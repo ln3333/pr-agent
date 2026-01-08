@@ -31,6 +31,28 @@ from pr_agent.tools.pr_description import insert_br_after_x_chars
 
 
 class PRCodeSuggestions:
+    PROGRESS_GIF_URL = "https://codium.ai/images/pr_agent/dual_ball_loading-crop.gif"
+
+    def _build_progress_body(self, completed_chunks: int | None = None, total_chunks: int | None = None) -> str:
+        body = "## Generating PR code suggestions\n\n"
+        if completed_chunks is not None and total_chunks is not None and total_chunks > 0:
+            body += f"Progress: **{completed_chunks}/{total_chunks}** diff chunks processed.\n\n"
+        body += f"Work in progress ...<br>\n<img src=\"{self.PROGRESS_GIF_URL}\" width=48>"
+        return body
+
+    def _maybe_update_progress(self, completed_chunks: int, total_chunks: int) -> None:
+        try:
+            if not (get_settings().config.publish_output and get_settings().config.publish_output_progress):
+                return
+            if not self.progress_response:
+                return
+            self.git_provider.edit_comment(
+                self.progress_response, body=self._build_progress_body(completed_chunks=completed_chunks, total_chunks=total_chunks)
+            )
+        except Exception as e:
+            # Progress updates are best-effort; never fail the main flow
+            get_logger().debug(f"Failed to update progress comment: {e}")
+
     def __init__(self, pr_url: str, cli_mode=False, args: list = None,
                  ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler):
 
@@ -86,8 +108,7 @@ class PRCodeSuggestions:
                                           self.pr_code_suggestions_prompt_system,
                                           self.pr_code_suggestions_prompt_user)
 
-        self.progress = f"## Generating PR code suggestions\n\n"
-        self.progress += f"""\nWork in progress ...<br>\n<img src="https://codium.ai/images/pr_agent/dual_ball_loading-crop.gif" width=48>"""
+        self.progress = self._build_progress_body()
         self.progress_response = None
 
     async def run(self):
@@ -700,16 +721,31 @@ class PRCodeSuggestions:
 
             # parallelize calls to AI:
             if get_settings().pr_code_suggestions.parallel_calls:
-                prediction_list = await asyncio.gather(
-                    *[self._get_prediction(model, patches_diff, patches_diff_no_line_numbers) for
-                      patches_diff, patches_diff_no_line_numbers in
-                      zip(self.patches_diff_list, self.patches_diff_list_no_line_numbers)])
+                total_chunks = len(self.patches_diff_list)
+                self._maybe_update_progress(0, total_chunks)
+                tasks = [
+                    asyncio.create_task(self._get_prediction(model, patches_diff, patches_diff_no_line_numbers))
+                    for patches_diff, patches_diff_no_line_numbers in zip(
+                        self.patches_diff_list, self.patches_diff_list_no_line_numbers
+                    )
+                ]
+                prediction_list = []
+                completed = 0
+                for task in asyncio.as_completed(tasks):
+                    prediction_list.append(await task)
+                    completed += 1
+                    self._maybe_update_progress(completed, total_chunks)
                 self.prediction_list = prediction_list
             else:
                 prediction_list = []
-                for patches_diff, patches_diff_no_line_numbers in zip(self.patches_diff_list, self.patches_diff_list_no_line_numbers):
+                total_chunks = len(self.patches_diff_list)
+                self._maybe_update_progress(0, total_chunks)
+                for i, (patches_diff, patches_diff_no_line_numbers) in enumerate(
+                    zip(self.patches_diff_list, self.patches_diff_list_no_line_numbers), start=1
+                ):
                     prediction = await self._get_prediction(model, patches_diff, patches_diff_no_line_numbers)
                     prediction_list.append(prediction)
+                    self._maybe_update_progress(i, total_chunks)
 
             data = {"code_suggestions": []}
             for j, predictions in enumerate(prediction_list):  # each call adds an element to the list
